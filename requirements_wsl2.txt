@@ -1,0 +1,6 @@
+# WSL2 side — GPU training only
+numpy==1.26.4
+scipy==1.13.0
+tensorflow[and-cuda]==2.16.1   # pulls in CUDA/cuDNN via pip (WSL2 + NVIDIA GPU)
+scikit-learn==1.5.0
+matplotlib==3.8.4

@@ -1,0 +1,9 @@
+# Windows side — GUI + DAQ + inference (CPU)
+pyserial==3.5
+numpy==1.26.4
+scipy==1.13.0
+PyQt5==5.15.10
+pyqtgraph==0.13.7
+matplotlib==3.8.4
+tensorflow==2.16.1      # CPU-only on Windows, used for inference only
+scikit-learn==1.5.0
