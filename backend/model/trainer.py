@@ -240,7 +240,7 @@ def main() -> None:
             epochs=args.epochs,
             batch_size=args.batch_size,
             callbacks=callbacks,
-            verbose=1,
+            verbose=0,
         )
 
         # ── final evaluation on validation set ────────────────────────────────

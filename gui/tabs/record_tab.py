@@ -40,6 +40,7 @@ from PyQt5.QtWidgets import (
     QProgressBar,
     QPushButton,
     QRadioButton,
+    QScrollArea,
     QSpinBox,
     QSplitter,
     QStackedWidget,
@@ -58,6 +59,15 @@ POST_TIMER_SECS = 3
 
 CLASS_LABELS = ["Vacant", "1 Person", "2 Persons", "3 Persons"]
 CLASS_FILES  = ["vacant.npy", "one_person.npy", "two_persons.npy", "three_persons.npy"]
+
+# Class-specific pre-timer instruction shown during the 10-second countdown.
+# Vacant → leave the room.  1/2/3 Persons → people must be inside the room.
+PRE_MESSAGES = [
+    "Please EXIT the room.\nRecording  'Vacant'  starts in:",
+    "Be inside the room with  1 person.\nRecording  '1 Person'  starts in:",
+    "Be inside the room with  2 persons.\nRecording  '2 Persons'  starts in:",
+    "Be inside the room with  3 persons.\nRecording  '3 Persons'  starts in:",
+]
 
 
 class _State(Enum):
@@ -97,11 +107,17 @@ class RecordTab(QWidget):
         self.csi_plot = CSILivePlot()
         splitter.addWidget(self.csi_plot)
 
-        # ── right: controls ────────────────────────────────────────────────────
-        right = QWidget()
-        right.setMaximumWidth(340)
-        right_layout = QVBoxLayout(right)
+        # ── right: controls (wrapped in scroll so nothing is ever clipped) ─────
+        right_content = QWidget()
+        right_layout = QVBoxLayout(right_content)
         right_layout.setSpacing(12)
+
+        right_scroll = QScrollArea()
+        right_scroll.setWidgetResizable(True)
+        right_scroll.setFrameShape(QScrollArea.NoFrame)
+        right_scroll.setWidget(right_content)
+        right_scroll.setMaximumWidth(360)
+        right = right_scroll
 
         # class selector
         class_box = QGroupBox("Select Recording Class")
@@ -224,12 +240,12 @@ class RecordTab(QWidget):
             return
 
         self._rec_duration = self._dur_spin.value()
-        cls_name = CLASS_LABELS[self._selected_class()]
+        cls_idx = self._selected_class()
         self._state = _State.PRE_TIMER
         self._stack.setCurrentIndex(1)
         self._countdown.start(
             PRE_TIMER_SECS,
-            f"Please exit the room.\nRecording  '{cls_name}'  starts in:",
+            PRE_MESSAGES[cls_idx],
             show_cancel=True,
             accent_color="#E74C3C",
         )

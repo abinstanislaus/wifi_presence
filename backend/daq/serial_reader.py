@@ -154,8 +154,8 @@ class SerialReader:
         if n_pairs < 2:
             return None
 
-        real  = np.array(values[0::2], dtype=np.float64)   # [r0, r1, ...]
-        imag  = np.array(values[1::2], dtype=np.float64)   # [i0, i1, ...]
+        real  = np.array(values[0:2*n_pairs:2], dtype=np.float64)   # [r0, r1, ...]
+        imag  = np.array(values[1:2*n_pairs:2], dtype=np.float64)   # [i0, i1, ...]
 
         amp   = np.sqrt(real ** 2 + imag ** 2).astype(np.float32)
         phase = np.arctan2(imag, real).astype(np.float32)

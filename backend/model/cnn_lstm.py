@@ -95,7 +95,6 @@ def build_model(
         128,
         return_sequences=True,
         dropout=0.2,
-        recurrent_dropout=0.1,
         name="lstm_a",
     )(x)
 

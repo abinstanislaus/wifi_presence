@@ -69,28 +69,23 @@ class HampelFilter:
 
     def _apply_1d(self, s: np.ndarray) -> np.ndarray:
         """
-        Apply Hampel filter to a 1-D signal s of length N.
-
-        Edge handling: window is clamped to [0, N) so boundary samples
-        use an asymmetric (but still valid) window.
+        Vectorised Hampel filter on a 1-D signal using sliding_window_view.
+        Edge handling: signal is padded with edge values before windowing.
         """
-        N      = len(s)
-        out    = s.copy()
-        k      = self.k
-        thresh = self.threshold
+        from numpy.lib.stride_tricks import sliding_window_view
 
-        for t in range(N):
-            lo  = max(0, t - k)
-            hi  = min(N, t + k + 1)
-            win = s[lo:hi]
+        k   = self.k
+        win = 2 * k + 1
 
-            med   = np.median(win)
-            mad   = np.median(np.abs(win - med))
-            sigma = 1.4826 * mad
+        # Pad edges so every sample gets a full-width window
+        padded  = np.pad(s, k, mode="edge")
+        windows = sliding_window_view(padded, win)   # [N, win], zero-copy view
 
-            # Avoid division-by-zero on constant windows (sigma == 0).
-            # A constant window has no outlier by definition.
-            if sigma > 0 and abs(s[t] - med) > thresh * sigma:
-                out[t] = med
+        medians = np.median(windows, axis=1)
+        mads    = np.median(np.abs(windows - medians[:, None]), axis=1)
+        sigmas  = 1.4826 * mads
 
+        out      = s.copy()
+        outliers = (sigmas > 0) & (np.abs(s - medians) > self.threshold * sigmas)
+        out[outliers] = medians[outliers]
         return out

@@ -10,14 +10,16 @@ B. Test Session  (timed, logged)
    Select the expected class → Start Test → pre-timer (10 s) → inference
    runs for user-set duration → post-timer (3 s) → accuracy report shown.
 
-The model is loaded with compile=False so no custom loss class is needed
-at inference time.  Runs on Windows CPU — fast enough for 500 ms windows.
+Model prediction runs inside WSL2 via InferenceWSLBridge (binary stdin/stdout
+pipe).  Preprocessing (butterworth filter, feature extraction) stays on
+Windows — no TensorFlow needed on the Windows side.
 """
 
 from __future__ import annotations
 
 import collections
 import json
+import threading
 from enum import Enum, auto
 from pathlib import Path
 
@@ -32,6 +34,7 @@ from PyQt5.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QRadioButton,
     QSpinBox,
@@ -60,39 +63,76 @@ class _State(Enum):
     TEST_POST  = auto()
 
 
-# ── background model loader ───────────────────────────────────────────────────
+# ── background bridge loader ──────────────────────────────────────────────────
 
-class _ModelLoader(QThread):
-    loaded  = pyqtSignal(object, dict)   # (model, metadata)
-    failed  = pyqtSignal(str)
+class _BridgeLoader(QThread):
+    """Start InferenceWSLBridge in a background thread; emit when ready."""
+    ready  = pyqtSignal(object, dict)   # (bridge, metadata)
+    failed = pyqtSignal(str)
 
-    def __init__(self, model_path: Path) -> None:
+    def __init__(self, model_path: Path, project_root: Path) -> None:
         super().__init__()
         self._path = model_path
+        self._root = project_root
 
     def run(self) -> None:
-        try:
-            import tensorflow as tf
-            model = tf.keras.models.load_model(str(self._path), compile=False)
-            meta_path = self._path.parent / "metadata.json"
-            meta = {}
-            if meta_path.exists():
+        from backend.wsl_bridge import InferenceWSLBridge  # noqa
+
+        bridge = InferenceWSLBridge(self._root)
+        done: threading.Event = threading.Event()
+        result: dict = {}
+
+        def on_ready() -> None:
+            result["ok"] = True
+            done.set()
+
+        def on_error(msg: str) -> None:
+            result["error"] = msg
+            done.set()
+
+        bridge.on_ready = on_ready
+        bridge.on_error = on_error
+
+        meta: dict = {}
+        meta_path = self._path.parent / "metadata.json"
+        if meta_path.exists():
+            try:
                 with open(meta_path) as f:
                     meta = json.load(f)
-            self.loaded.emit(model, meta)
+            except Exception:
+                pass
+
+        try:
+            bridge.start(self._path)
         except Exception as exc:
             self.failed.emit(str(exc))
+            return
+
+        if not done.wait(timeout=60):
+            bridge.stop()
+            self.failed.emit("WSL2 inference worker timed out during model load")
+            return
+
+        if "error" in result:
+            self.failed.emit(result["error"])
+            return
+
+        self.ready.emit(bridge, meta)
 
 
 # ── inference tab ─────────────────────────────────────────────────────────────
 
 class InferenceTab(QWidget):
+    _sig_bridge_error = pyqtSignal(str)
+
     def __init__(self, main_window) -> None:
         super().__init__()
         self._mw     = main_window
         self._state  = _State.IDLE
-        self._model  = None
+        self._bridge = None   # InferenceWSLBridge when loaded
         self._meta: dict = {}
+
+        self._sig_bridge_error.connect(self._on_bridge_crashed)
 
         # preprocessing objects (created lazily after n_sub is known)
         self._pipeline  = None
@@ -101,6 +141,8 @@ class InferenceTab(QWidget):
         # local amplitude ring buffer for the inference window
         self._amp_buf:   collections.deque = collections.deque(maxlen=300)
         self._phase_buf: collections.deque = collections.deque(maxlen=300)
+
+        self._predict_miss = 0   # consecutive predict() timeouts
 
         # test-session state
         self._test_duration    = 60
@@ -115,6 +157,13 @@ class InferenceTab(QWidget):
         self._test_tick_timer = QTimer(self)
         self._test_tick_timer.setInterval(1000)
         self._test_tick_timer.timeout.connect(self._test_tick)
+
+        # poll WSL2 worker stderr into debug log every second
+        self._stderr_poll_timer = QTimer(self)
+        self._stderr_poll_timer.setInterval(1000)
+        self._stderr_poll_timer.timeout.connect(self._poll_wsl2_stderr)
+        self._stderr_poll_timer.start()
+        self._stderr_idx = 0   # next unread index into bridge._stderr_lines
 
         self._build_ui()
 
@@ -174,6 +223,11 @@ class InferenceTab(QWidget):
         # confidence bars
         self._conf_bars = ConfidenceBars()
         right_lay.addWidget(self._conf_bars)
+
+        self._buf_status_lbl = QLabel("")
+        self._buf_status_lbl.setAlignment(Qt.AlignCenter)
+        self._buf_status_lbl.setStyleSheet("color:#E67E22; font-size:11px;")
+        right_lay.addWidget(self._buf_status_lbl)
 
         # ── Live Inference controls ────────────────────────────────────────────
         live_box = QGroupBox("Live Inference")
@@ -274,6 +328,17 @@ class InferenceTab(QWidget):
         splitter.setSizes([700, 360])
         root.addWidget(splitter)
 
+        # ── debug log ─────────────────────────────────────────────────────────
+        self._debug_log = QPlainTextEdit()
+        self._debug_log.setReadOnly(True)
+        self._debug_log.setMaximumHeight(120)
+        self._debug_log.setFont(QFont("Consolas", 9))
+        self._debug_log.setStyleSheet(
+            "QPlainTextEdit { background:#1a1a1a; color:#00ff88; border:1px solid #333; }"
+        )
+        self._debug_log.setPlaceholderText("WSL2 inference log will appear here…")
+        root.addWidget(self._debug_log)
+
         self._populate_model_list()
 
     # ── model management ──────────────────────────────────────────────────────
@@ -302,19 +367,28 @@ class InferenceTab(QWidget):
             QMessageBox.warning(self, "Not Found", f"Model file not found:\n{path}")
             return
 
+        # Stop any previously running bridge cleanly
+        if self._bridge is not None:
+            self._bridge.stop()
+            self._bridge = None
+
         self._state = _State.LOADING
-        self._model_status_lbl.setText("Loading model…")
+        self._model_status_lbl.setText("Loading model in WSL2 (warm-up takes ~15 s)…")
         self._load_btn.setEnabled(False)
 
-        self._loader = _ModelLoader(Path(path))
-        self._loader.loaded.connect(self._on_model_loaded)
+        root = Path(__file__).resolve().parents[2]
+        self._loader = _BridgeLoader(Path(path), root)
+        self._loader.ready.connect(self._on_model_loaded)
         self._loader.failed.connect(self._on_model_failed)
         self._loader.start()
 
-    def _on_model_loaded(self, model, meta: dict) -> None:
-        self._model = model
-        self._meta  = meta
-        self._state = _State.READY
+    def _on_model_loaded(self, bridge, meta: dict) -> None:
+        self._bridge = bridge
+        self._meta   = meta
+        self._state  = _State.READY
+        bridge.on_error = lambda msg: self._sig_bridge_error.emit(msg)
+        self._stderr_idx = 0
+        self._dbg(f"Bridge READY — room={meta.get('room','?')} n_sub={meta.get('n_sub','?')} acc={meta.get('val_accuracy','?')}")
 
         n_sub   = meta.get("n_sub", 64)
         room    = meta.get("room", "?")
@@ -338,7 +412,7 @@ class InferenceTab(QWidget):
 
         n_classes   = meta.get("n_classes", 4)
         class_names = meta.get("class_names", CLASS_NAMES[:n_classes])
-        self._conf_bars.__init__(class_names)   # re-init with correct classes
+        self._conf_bars.reset()   # clear bars; labels already match (4 classes)
 
         self._live_start_btn.setEnabled(True)
         self._test_start_btn.setEnabled(True)
@@ -348,11 +422,28 @@ class InferenceTab(QWidget):
         self._model_status_lbl.setText(f"Failed: {err}")
         self._model_status_lbl.setStyleSheet("color:#E74C3C;")
         self._load_btn.setEnabled(True)
+        self._dbg(f"Bridge FAILED: {err}")
         QMessageBox.critical(self, "Load Failed", err)
+
+    def _on_bridge_crashed(self, msg: str) -> None:
+        self._infer_timer.stop()
+        self._test_tick_timer.stop()
+        self._bridge = None
+        self._state  = _State.IDLE
+        self._live_start_btn.setEnabled(False)
+        self._live_stop_btn.setEnabled(False)
+        self._test_start_btn.setEnabled(False)
+        self._load_btn.setEnabled(True)
+        self._model_status_lbl.setText("Bridge crashed — reload model")
+        self._model_status_lbl.setStyleSheet("color:#E74C3C;")
+        QMessageBox.critical(self, "Inference Error", f"WSL2 worker crashed:\n{msg}")
 
     # ── live inference ────────────────────────────────────────────────────────
 
     def _on_live_start(self) -> None:
+        if self._bridge is None:
+            QMessageBox.warning(self, "No Model", "Load a model first.")
+            return
         if not self._mw.serial_reader:
             QMessageBox.warning(self, "Not Connected", "Connect to ESP32 first.")
             return
@@ -369,6 +460,7 @@ class InferenceTab(QWidget):
         self._live_stop_btn.setEnabled(False)
         self._test_start_btn.setEnabled(True)
         self._conf_bars.reset()
+        self._buf_status_lbl.setText("")
 
     # ── test session ──────────────────────────────────────────────────────────
 
@@ -465,43 +557,114 @@ class InferenceTab(QWidget):
     # ── core inference ────────────────────────────────────────────────────────
 
     def _run_inference(self) -> None:
-        if self._model is None or self._pipeline is None or self._extractor is None:
+        if self._bridge is None or not self._bridge.is_ready \
+                or self._pipeline is None or self._extractor is None:
+            self._dbg(
+                f"SKIP: bridge={self._bridge is not None} "
+                f"ready={self._bridge.is_ready if self._bridge else 'N/A'} "
+                f"pipeline={self._pipeline is not None}"
+            )
             return
-        if len(self._amp_buf) < self._extractor.win_size:
+        have = len(self._amp_buf)
+        need = self._extractor.win_size
+        if have < need:
+            self._buf_status_lbl.setText(f"Buffering…  {have} / {need} samples")
+            self._dbg(f"BUFFERING {have}/{need}")
             return
+        self._buf_status_lbl.setText("")
 
-        amp_arr   = np.array(self._amp_buf,   dtype=np.float32)
-        phase_arr = np.array(self._phase_buf,  dtype=np.float32)
+        try:
+            amp_arr   = np.array(self._amp_buf,  dtype=np.float32)
+            phase_arr = np.array(self._phase_buf, dtype=np.float32)
 
-        # run preprocessing on the tail window
-        win = self._extractor.win_size
-        amp_w   = amp_arr[-win:]
-        phase_w = phase_arr[-win:]
+            win     = self._extractor.win_size
+            amp_w   = amp_arr[-win:]
+            phase_w = phase_arr[-win:]
 
-        amp_f, phase_f = self._pipeline.process(
-            np.concatenate([amp_w, phase_w], axis=1)
-        )
+            self._dbg(f"amp_w={amp_w.shape} phase_w={phase_w.shape}")
 
-        x = self._extractor.realtime_window(amp_f, phase_f)
-        if x is None:
-            return
+            amp_f, phase_f = self._pipeline.process(
+                np.concatenate([amp_w, phase_w], axis=1)
+            )
 
-        probs = self._model.predict(x, verbose=0)[0]    # [n_classes]
-        pred  = int(np.argmax(probs))
+            self._dbg(f"amp_f={amp_f.shape} → extracting features…")
 
-        self._conf_bars.update_probs(probs)
+            x = self._extractor.realtime_window(amp_f, phase_f)
+            if x is None:
+                self._dbg("realtime_window returned None")
+                return
 
-        if self._state == _State.TEST_RUN:
-            self._test_log.append(pred)
+            self._dbg(f"x={x.shape} → sending to WSL2…")
+
+            probs = self._bridge.predict(x, timeout=1.0)
+            if probs is None:
+                self._predict_miss += 1
+                self._dbg(f"predict() timeout #{self._predict_miss}")
+                if self._predict_miss >= 3:
+                    self._buf_status_lbl.setText("⚠ No response from WSL2 worker")
+                return
+            self._predict_miss = 0
+            self._buf_status_lbl.setText("")
+            pred = int(np.argmax(probs))
+            labels = ["Vacant", "1 Person", "2 Persons", "3 Persons"]
+            self._dbg(
+                f"→ {labels[pred]}  "
+                + "  ".join(f"{labels[i]}:{probs[i]:.0%}" for i in range(len(probs)))
+            )
+
+            self._conf_bars.update_probs(probs)
+
+            if self._state == _State.TEST_RUN:
+                self._test_log.append(pred)
+
+        except Exception as exc:
+            import traceback
+            self._dbg(f"EXCEPTION: {traceback.format_exc()}")
+            self._infer_timer.stop()
+            self._live_start_btn.setEnabled(True)
+            self._live_stop_btn.setEnabled(False)
+            self._state = _State.READY
+            from PyQt5.QtWidgets import QMessageBox
+            QMessageBox.critical(self, "Inference Error", str(exc))
 
     # ── data feed (called by main window data timer) ──────────────────────────
 
     def push_csi(self, amp: np.ndarray, phase: np.ndarray) -> None:
         self.csi_plot.push(amp)
+
+        # Normalise length so np.array(self._amp_buf) never gets
+        # inhomogeneous shapes from variable-length startup frames.
+        amp   = np.asarray(amp,   dtype=np.float32).ravel()
+        phase = np.asarray(phase, dtype=np.float32).ravel()
+        if self._amp_buf:
+            n = len(self._amp_buf[0])
+            amp   = amp[:n]   if len(amp)   > n else np.pad(amp,   (0, max(0, n - len(amp))))
+            phase = phase[:n] if len(phase) > n else np.pad(phase, (0, max(0, n - len(phase))))
         self._amp_buf.append(amp)
         self._phase_buf.append(phase)
 
     # ── helpers ───────────────────────────────────────────────────────────────
+
+    def _poll_wsl2_stderr(self) -> None:
+        """Forward new WSL2 worker stderr lines into the debug log."""
+        if self._bridge is None:
+            return
+        lines = self._bridge._stderr_lines
+        while self._stderr_idx < len(lines):
+            line = lines[self._stderr_idx]
+            self._stderr_idx += 1
+            if line.strip():
+                self._dbg(f"[WSL2] {line}")
+
+    def _dbg(self, msg: str) -> None:
+        """Append a timestamped line to the debug log panel and print it."""
+        import time
+        line = f"[{time.strftime('%H:%M:%S')}] {msg}"
+        try:
+            print(line, flush=True)
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            print(line.encode("ascii", "replace").decode("ascii"), flush=True)
+        self._debug_log.appendPlainText(line)
 
     @staticmethod
     def _fmt(seconds: int) -> str:

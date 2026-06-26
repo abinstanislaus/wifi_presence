@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 import pyqtgraph as pg
 from PyQt5.QtCore import Qt, pyqtSignal
-from PyQt5.QtGui import QFont
+from PyQt5.QtGui import QBrush, QColor, QFont
 from PyQt5.QtWidgets import (
     QFrame,
     QGridLayout,
@@ -84,15 +84,25 @@ class TrainTab(QWidget):
     def _build_dataset_box(self) -> QGroupBox:
         box = QGroupBox("Dataset  (current room)")
         lay = QVBoxLayout(box)
-        self._ds_table = QTableWidget(len(CLASS_LABELS), 2)
-        self._ds_table.setHorizontalHeaderLabels(["Class", "Samples"])
-        self._ds_table.setMaximumHeight(130)
-        self._ds_table.horizontalHeader().setStretchLastSection(True)
+        self._ds_table = QTableWidget(len(CLASS_LABELS), 3)
+        self._ds_table.setHorizontalHeaderLabels(["Class", "Samples", "Status"])
+        self._ds_table.setMaximumHeight(140)
+        hdr = self._ds_table.horizontalHeader()
+        hdr.setStretchLastSection(False)
+        hdr.setSectionResizeMode(1, hdr.Stretch)
         self._ds_table.setEditTriggers(QTableWidget.NoEditTriggers)
         for i, lbl in enumerate(CLASS_LABELS):
             self._ds_table.setItem(i, 0, QTableWidgetItem(lbl))
             self._ds_table.setItem(i, 1, QTableWidgetItem("—"))
+            self._ds_table.setItem(i, 2, QTableWidgetItem("✗ Missing"))
+        self._ds_table.setColumnWidth(2, 90)
+
+        self._readiness_lbl = QLabel("")
+        self._readiness_lbl.setWordWrap(True)
+        self._readiness_lbl.setStyleSheet("color:#E74C3C; font-size:11px; padding:2px 0;")
+
         lay.addWidget(self._ds_table)
+        lay.addWidget(self._readiness_lbl)
         return box
 
     def _build_hp_box(self) -> QGroupBox:
@@ -132,8 +142,10 @@ class TrainTab(QWidget):
         self._train_btn.setStyleSheet(
             "QPushButton{background:#2980B9;color:white;border-radius:6px;}"
             "QPushButton:hover{background:#2471A3;}"
-            "QPushButton:disabled{background:#aaa;}"
+            "QPushButton:disabled{background:#aaa;color:#eee;}"
         )
+        self._train_btn.setEnabled(False)
+        self._train_btn.setToolTip("Record all 4 classes first")
         self._train_btn.clicked.connect(self._on_start)
 
         self._stop_btn = QPushButton("■  Stop")
@@ -254,13 +266,52 @@ class TrainTab(QWidget):
             if path.exists():
                 try:
                     arr = np.load(path, mmap_mode="r")
-                    est = max(0, (len(arr) - 200) // 20 + 1)
-                    txt = f"{len(arr):,} raw  (~{est:,} windows)"
+                    n   = len(arr)
+                    est = max(0, (n - 200) // 20 + 1)
+                    txt = f"{n:,} raw  (~{est:,} windows)"
+                    status_txt = "✓ Ready"
+                    status_color = "#27AE60"
                 except Exception:
                     txt = "error"
+                    status_txt = "✗ Error"
+                    status_color = "#E74C3C"
             else:
-                txt = "0"
+                txt = "—"
+                status_txt = "✗ Missing"
+                status_color = "#E74C3C"
             self._ds_table.setItem(i, 1, QTableWidgetItem(txt))
+            status_item = QTableWidgetItem(status_txt)
+            status_item.setForeground(QBrush(QColor(status_color)))
+            self._ds_table.setItem(i, 2, status_item)
+
+        self._check_ready()
+
+    def _check_ready(self) -> None:
+        room = self._mw.room_name.strip()
+        if not room:
+            self._train_btn.setEnabled(False)
+            self._readiness_lbl.setText("Enter a room name first.")
+            return
+
+        root    = Path(__file__).resolve().parents[2]
+        missing = [
+            CLASS_LABELS[i]
+            for i, fname in enumerate(CLASS_FILES)
+            if not (root / "datasets" / room / fname).exists()
+        ]
+
+        if missing:
+            self._train_btn.setEnabled(False)
+            self._train_btn.setToolTip(
+                "Missing classes: " + ", ".join(missing)
+            )
+            self._readiness_lbl.setText(
+                "⚠  Cannot train yet — missing: " + ", ".join(missing)
+            )
+        else:
+            self._train_btn.setEnabled(True)
+            self._train_btn.setToolTip("")
+            self._readiness_lbl.setText("")
 
     # ── handlers ──────────────────────────────────────────────────────────────
 

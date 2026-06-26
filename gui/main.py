@@ -273,11 +273,13 @@ class MainWindow(QMainWindow):
             except Exception:
                 break
 
+            # always feed inference buffer so it stays warm even when the tab
+            # is not visible — inference needs 200 samples regardless of active tab
+            self.inference_tab.push_csi(amp, phase)
+
             # route to active tab's CSI plot
             if active is self.record_tab:
                 self.record_tab.push_csi(amp)
-            elif active is self.inference_tab:
-                self.inference_tab.push_csi(amp, phase)
 
             self._sample_count += 1
             drained += 1
@@ -314,6 +316,8 @@ class MainWindow(QMainWindow):
         self._disconnect()
         if self.wsl_bridge.is_running:
             self.wsl_bridge.stop()
+        if self.inference_tab._bridge is not None:
+            self.inference_tab._bridge.stop()
         super().closeEvent(event)
 
 
